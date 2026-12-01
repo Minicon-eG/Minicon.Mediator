@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Minicon.Mediator.Internal;
 
@@ -24,11 +25,17 @@ public sealed class Mediator : IMediator
 	private static readonly ConcurrentDictionary<Type, StreamHandlerWrapper> StreamWrapperCache = new();
 
 	private readonly IServiceProvider _serviceProvider;
+	private readonly RequestProcessorKinds _requestProcessors;
 
 	public Mediator(IServiceProvider serviceProvider)
 	{
 		ArgumentNullException.ThrowIfNull(serviceProvider);
 		_serviceProvider = serviceProvider;
+
+		// Registered by AddMediator. Without it (mediator built by hand) nothing is known about the
+		// container, so processors are always looked up — correct, just without the fast path.
+		RequestProcessorRegistration? registration = serviceProvider.GetService<RequestProcessorRegistration>();
+		_requestProcessors = registration?.Kinds ?? RequestProcessorKinds.All;
 	}
 
 	/// <inheritdoc />
@@ -39,7 +46,7 @@ public sealed class Mediator : IMediator
 		Type requestType = request.GetType();
 		RequestHandlerWrapper untyped = RequestWrapperCache.GetOrAdd(requestType, CreateRequestWrapper);
 		RequestHandlerWrapper<TResponse> wrapper = (RequestHandlerWrapper<TResponse>)untyped;
-		return wrapper.Handle(request, _serviceProvider, cancellationToken);
+		return wrapper.Handle(request, _serviceProvider, _requestProcessors, cancellationToken);
 	}
 
 	/// <inheritdoc />
@@ -59,7 +66,7 @@ public sealed class Mediator : IMediator
 
 		Type requestType = request.GetType();
 		RequestHandlerWrapper wrapper = RequestWrapperCache.GetOrAdd(requestType, CreateRequestWrapper);
-		return wrapper.Handle(request, _serviceProvider, cancellationToken);
+		return wrapper.Handle(request, _serviceProvider, _requestProcessors, cancellationToken);
 	}
 
 	/// <inheritdoc />

@@ -6,7 +6,7 @@ namespace Minicon.Mediator.Internal;
 /// </summary>
 internal abstract class RequestHandlerWrapper
 {
-	public abstract Task<object?> Handle(object request, IServiceProvider serviceProvider, CancellationToken cancellationToken);
+	public abstract Task<object?> Handle(object request, IServiceProvider serviceProvider, RequestProcessorKinds processors, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -15,5 +15,5 @@ internal abstract class RequestHandlerWrapper
 /// </summary>
 internal abstract class RequestHandlerWrapper<TResponse> : RequestHandlerWrapper
 {
-	public abstract Task<TResponse> Handle(IRequest<TResponse> request, IServiceProvider serviceProvider, CancellationToken cancellationToken);
+	public abstract Task<TResponse> Handle(IRequest<TResponse> request, IServiceProvider serviceProvider, RequestProcessorKinds processors, CancellationToken cancellationToken);
 }

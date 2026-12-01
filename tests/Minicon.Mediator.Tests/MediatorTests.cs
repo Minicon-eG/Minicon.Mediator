@@ -350,6 +350,193 @@ public class MediatorTests
 		Assert.Equal(ServiceLifetime.Singleton, descriptor.Lifetime);
 	}
 
+	[Fact]
+	public async Task AddMediator_without_configuration_scans_the_calling_assembly()
+	{
+		var services = new ServiceCollection();
+		services.AddMediator();
+		var mediator = services.BuildServiceProvider().GetRequiredService<IMediator>();
+
+		Assert.Equal("Pong: hi", await mediator.Send(new Ping("hi")));
+	}
+
+	[Fact]
+	public async Task AddMediator_without_registered_assembly_falls_back_to_the_calling_assembly()
+	{
+		// The Mediator (martinothamar) call shape: lifetime configured, assemblies left to the
+		// source generator. Without the fallback this would register no handler at all.
+		var services = new ServiceCollection();
+		services.AddMediator(cfg => cfg.ServiceLifetime = ServiceLifetime.Singleton);
+		var mediator = services.BuildServiceProvider().GetRequiredService<IMediator>();
+
+		Assert.Equal("Pong: hi", await mediator.Send(new Ping("hi")));
+		Assert.Equal(
+			ServiceLifetime.Singleton,
+			services.First(d => d.ServiceType == typeof(IRequestHandler<Ping, string>)).Lifetime);
+	}
+
+	[Fact]
+	public void AddMediator_with_registered_assembly_does_not_add_the_calling_assembly()
+	{
+		// StreamTests' handlers live in this same assembly, so scanning a foreign assembly must not
+		// pick them up — otherwise the fallback would be firing when it should not.
+		var services = new ServiceCollection();
+		services.AddMediator(cfg => cfg.RegisterServicesFromAssemblyContaining<IMediator>());
+
+		Assert.DoesNotContain(services, d => d.ServiceType == typeof(IRequestHandler<Ping, string>));
+	}
+
+	// ---- Pre-/post-processors ----
+
+	public sealed class ProcessorLog
+	{
+		public List<string> Entries { get; } = new();
+	}
+
+	public record Processed(string Value) : IRequest<string>;
+
+	public sealed class ProcessedHandler : IRequestHandler<Processed, string>
+	{
+		private readonly ProcessorLog _log;
+		public ProcessedHandler(ProcessorLog log) => _log = log;
+
+		public ValueTask<string> Handle(Processed request, CancellationToken ct)
+		{
+			_log.Entries.Add("handler");
+			if (request.Value == "fail")
+			{
+				throw new InvalidOperationException("boom");
+			}
+
+			return ValueTask.FromResult($"done: {request.Value}");
+		}
+	}
+
+	// Closed — discovered by the assembly scan.
+	public sealed class ProcessedPreProcessor : IRequestPreProcessor<Processed>
+	{
+		private readonly ProcessorLog _log;
+		public ProcessedPreProcessor(ProcessorLog log) => _log = log;
+
+		public Task Process(Processed request, CancellationToken ct)
+		{
+			_log.Entries.Add($"pre: {request.Value}");
+			return Task.CompletedTask;
+		}
+	}
+
+	// Closed — discovered by the assembly scan.
+	public sealed class ProcessedPostProcessor : IRequestPostProcessor<Processed, string>
+	{
+		private readonly ProcessorLog _log;
+		public ProcessedPostProcessor(ProcessorLog log) => _log = log;
+
+		public Task Process(Processed request, string response, CancellationToken ct)
+		{
+			_log.Entries.Add($"post: {response}");
+			return Task.CompletedTask;
+		}
+	}
+
+	public sealed class ProcessedBehavior : IPipelineBehavior<Processed, string>
+	{
+		private readonly ProcessorLog _log;
+		public ProcessedBehavior(ProcessorLog log) => _log = log;
+
+		public async Task<string> Handle(Processed request, RequestHandlerDelegate<string> next, CancellationToken ct)
+		{
+			_log.Entries.Add("behavior before");
+			var result = await next();
+			_log.Entries.Add("behavior after");
+			return result;
+		}
+	}
+
+	// Open generic, same shape as a typical MediatR test post-processor. Not scanned.
+	public sealed class CapturingPostProcessor<TRequest, TResponse> : IRequestPostProcessor<TRequest, TResponse>
+		where TRequest : IRequest<TResponse>
+	{
+		private readonly ProcessorLog _log;
+		public CapturingPostProcessor(ProcessorLog log) => _log = log;
+
+		public Task Process(TRequest request, TResponse response, CancellationToken ct)
+		{
+			_log.Entries.Add($"captured {typeof(TRequest).Name}: {response}");
+			return Task.CompletedTask;
+		}
+	}
+
+	private static (IMediator Mediator, ProcessorLog Log) BuildWithLog(Action<IServiceCollection>? afterAddMediator = null, Action<MediatorServiceConfiguration>? configure = null)
+	{
+		var services = new ServiceCollection();
+		var log = new ProcessorLog();
+		services.AddSingleton(log);
+		services.AddMediator(cfg =>
+		{
+			cfg.RegisterServicesFromAssemblyContaining<MediatorTests>();
+			configure?.Invoke(cfg);
+		});
+		afterAddMediator?.Invoke(services);
+		return (services.BuildServiceProvider().GetRequiredService<IMediator>(), log);
+	}
+
+	[Fact]
+	public async Task Scanned_processors_run_around_behaviors_and_handler()
+	{
+		var (mediator, log) = BuildWithLog(s => s.AddTransient<IPipelineBehavior<Processed, string>, ProcessedBehavior>());
+
+		Assert.Equal("done: x", await mediator.Send(new Processed("x")));
+		Assert.Equal(
+			new[] { "pre: x", "behavior before", "handler", "behavior after", "post: done: x" },
+			log.Entries);
+	}
+
+	[Fact]
+	public async Task Processors_run_on_the_object_send_path()
+	{
+		var (mediator, log) = BuildWithLog();
+
+		Assert.Equal("done: y", await mediator.Send((object)new Processed("y")));
+		Assert.Equal(new[] { "pre: y", "handler", "post: done: y" }, log.Entries);
+	}
+
+	[Fact]
+	public async Task Open_generic_post_processor_registered_after_AddMediator_is_invoked()
+	{
+		var (mediator, log) = BuildWithLog(s =>
+			s.AddTransient(typeof(IRequestPostProcessor<,>), typeof(CapturingPostProcessor<,>)));
+
+		Assert.Equal("Pong: hi", await mediator.Send(new Ping("hi")));
+		Assert.Equal(new[] { "captured Ping: Pong: hi" }, log.Entries);
+	}
+
+	[Fact]
+	public async Task AddOpenRequestPostProcessor_registers_open_generic_post_processor()
+	{
+		var (mediator, log) = BuildWithLog(configure: cfg => cfg.AddOpenRequestPostProcessor(typeof(CapturingPostProcessor<,>)));
+
+		await mediator.Send(new Ping("hi"));
+		Assert.Equal(new[] { "captured Ping: Pong: hi" }, log.Entries);
+	}
+
+	[Fact]
+	public async Task Post_processors_are_skipped_when_the_handler_throws()
+	{
+		var (mediator, log) = BuildWithLog();
+
+		await Assert.ThrowsAsync<InvalidOperationException>(() => mediator.Send(new Processed("fail")));
+		Assert.Equal(new[] { "pre: fail", "handler" }, log.Entries);
+	}
+
+	[Fact]
+	public void Processor_configuration_rejects_types_not_implementing_the_interface()
+	{
+		var cfg = new MediatorServiceConfiguration();
+		Assert.Throws<InvalidOperationException>(() => cfg.AddRequestPreProcessor<PingHandler>());
+		Assert.Throws<InvalidOperationException>(() => cfg.AddOpenRequestPostProcessor(typeof(SafePipelineBehavior<,>)));
+		Assert.Throws<InvalidOperationException>(() => cfg.AddOpenRequestPostProcessor(typeof(ProcessedPostProcessor)));
+	}
+
 	// ---- Guard clauses ----
 
 	[Fact]

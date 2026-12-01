@@ -12,7 +12,7 @@ namespace Minicon.Mediator.Internal;
 internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHandlerWrapper<TResponse>
 	where TRequest : IRequest<TResponse>
 {
-	public override Task<TResponse> Handle(IRequest<TResponse> request, IServiceProvider serviceProvider, CancellationToken cancellationToken)
+	public override Task<TResponse> Handle(IRequest<TResponse> request, IServiceProvider serviceProvider, RequestProcessorKinds processors, CancellationToken cancellationToken)
 	{
 		TRequest typedRequest = (TRequest)request;
 		IRequestHandler<TRequest, TResponse> handler = serviceProvider.GetRequiredService<IRequestHandler<TRequest, TResponse>>();
@@ -23,6 +23,12 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
 		IPipelineBehavior<TRequest, TResponse>[] behaviorArray = behaviors as IPipelineBehavior<TRequest, TResponse>[]
 			?? ToArray(behaviors);
 
+		if (processors != RequestProcessorKinds.None)
+		{
+			// Only taken when the container has pre-/post-processors at all (see RequestProcessorRegistration).
+			return HandleWithProcessors(behaviorArray, typedRequest, handler, serviceProvider, processors, cancellationToken);
+		}
+
 		if (behaviorArray.Length == 0)
 		{
 			// Hot path: skip pipeline construction entirely.
@@ -32,9 +38,49 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
 		return ExecutePipeline(behaviorArray, 0, typedRequest, handler, cancellationToken);
 	}
 
-	public override async Task<object?> Handle(object request, IServiceProvider serviceProvider, CancellationToken cancellationToken)
+	public override async Task<object?> Handle(object request, IServiceProvider serviceProvider, RequestProcessorKinds processors, CancellationToken cancellationToken)
 	{
-		TResponse response = await Handle((IRequest<TResponse>)request, serviceProvider, cancellationToken).ConfigureAwait(false);
+		TResponse response = await Handle((IRequest<TResponse>)request, serviceProvider, processors, cancellationToken).ConfigureAwait(false);
+		return response;
+	}
+
+	/// <summary>
+	/// Pre-processors → behaviors → handler → post-processors. Same order as MediatR, where the
+	/// processor behaviors are registered before (i.e. outside of) all user behaviors.
+	/// Post-processors only run when the pipeline completed without throwing.
+	/// </summary>
+	private static async Task<TResponse> HandleWithProcessors(
+		IPipelineBehavior<TRequest, TResponse>[] behaviors,
+		TRequest request,
+		IRequestHandler<TRequest, TResponse> handler,
+		IServiceProvider serviceProvider,
+		RequestProcessorKinds processors,
+		CancellationToken cancellationToken)
+	{
+		if ((processors & RequestProcessorKinds.Pre) != 0)
+		{
+			IEnumerable<IRequestPreProcessor<TRequest>> resolved = serviceProvider.GetServices<IRequestPreProcessor<TRequest>>();
+			IRequestPreProcessor<TRequest>[] preProcessors = resolved as IRequestPreProcessor<TRequest>[] ?? ToArray(resolved);
+			for (int i = 0; i < preProcessors.Length; i++)
+			{
+				await preProcessors[i].Process(request, cancellationToken).ConfigureAwait(false);
+			}
+		}
+
+		TResponse response = behaviors.Length == 0
+			? await handler.Handle(request, cancellationToken).ConfigureAwait(false)
+			: await ExecutePipeline(behaviors, 0, request, handler, cancellationToken).ConfigureAwait(false);
+
+		if ((processors & RequestProcessorKinds.Post) != 0)
+		{
+			IEnumerable<IRequestPostProcessor<TRequest, TResponse>> resolved = serviceProvider.GetServices<IRequestPostProcessor<TRequest, TResponse>>();
+			IRequestPostProcessor<TRequest, TResponse>[] postProcessors = resolved as IRequestPostProcessor<TRequest, TResponse>[] ?? ToArray(resolved);
+			for (int i = 0; i < postProcessors.Length; i++)
+			{
+				await postProcessors[i].Process(request, response, cancellationToken).ConfigureAwait(false);
+			}
+		}
+
 		return response;
 	}
 
@@ -59,20 +105,20 @@ internal sealed class RequestHandlerWrapperImpl<TRequest, TResponse> : RequestHa
 		return behavior.Handle(request, Next, cancellationToken);
 	}
 
-	private static IPipelineBehavior<TRequest, TResponse>[] ToArray(IEnumerable<IPipelineBehavior<TRequest, TResponse>> behaviors)
+	private static T[] ToArray<T>(IEnumerable<T> items)
 	{
 		// ICollection fast-path keeps us off LINQ.
-		if (behaviors is ICollection<IPipelineBehavior<TRequest, TResponse>> collection)
+		if (items is ICollection<T> collection)
 		{
-			IPipelineBehavior<TRequest, TResponse>[] array = new IPipelineBehavior<TRequest, TResponse>[collection.Count];
+			T[] array = new T[collection.Count];
 			collection.CopyTo(array, 0);
 			return array;
 		}
 
-		List<IPipelineBehavior<TRequest, TResponse>> list = new();
-		foreach (IPipelineBehavior<TRequest, TResponse> b in behaviors)
+		List<T> list = new();
+		foreach (T item in items)
 		{
-			list.Add(b);
+			list.Add(item);
 		}
 
 		return list.ToArray();

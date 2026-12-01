@@ -57,6 +57,14 @@ object-typisierten Eintritt (`Send`/`CreateStream`/`Publish`) auf stark typisier
    sie yieldet (Consumer kann jederzeit `break`en/canceln). Das ist ein Vertragsversprechen aus der README,
    also beim Ändern keine Zwischen-Collection einziehen.
 
+3a. **Pre-/Post-Processors** laufen *nicht* als Behaviors (MediatRs `RequestPre/PostProcessorBehavior`
+   gibt es hier nicht), sondern direkt im Request-Wrapper (`HandleWithProcessors`): Pre → Behaviors → Handler →
+   Post (Post nur bei Erfolg). Damit der 0-Behaviors-Fast-Path erhalten bleibt, registriert `AddMediator` ein
+   Singleton `RequestProcessorRegistration`, das **beim ersten Auflösen** (also nach dem Container-Build) die
+   `IServiceCollection` nach Processor-Registrierungen durchsucht — so werden auch nach `AddMediator`
+   registrierte Processors (Test-Setups!) erkannt. `Mediator` liest die Flags im Konstruktor; fehlt die
+   Registrierung, wird immer nach Processors gesucht.
+
 4. **`Internal/NotificationHandlerWrapper[Impl].cs`** — sequentielle Fan-out-Dispatch an alle Handler.
    Fast Path bei genau einem Handler (keine Exception-Aggregation); bei mehreren wird lazy zu
    `AggregateException` aggregiert, einzelne Exceptions per `ExceptionDispatchInfo` rethrown.
@@ -69,6 +77,13 @@ object-typisierten Eintritt (`Send`/`CreateStream`/`Publish`) auf stark typisier
    konfigurierten Assemblies nach `IRequestHandler<,>`, `IStreamRequestHandler<,>` und
    `INotificationHandler<>` (Lifetime: Default **Transient**). `ReflectionTypeLoadException` wird toleriert
    (nur ladbare Typen werden registriert).
+   Beide Overloads (`AddMediator()` und `AddMediator(cfg => …)`) fallen auf `Assembly.GetCallingAssembly()`
+   zurück, wenn keine Assembly registriert wurde — sonst registriert die `Mediator`-Aufrufform
+   `AddMediator(cfg => cfg.ServiceLifetime = …)` still gar keinen Handler. Deshalb `[MethodImpl(NoInlining)]`
+   auf beiden Overloads, und der `GetCallingAssembly()`-Aufruf steht bewusst hinter der Count-Prüfung
+   (unter NativeAOT nicht unterstützt) — beim Ändern nicht in `AddMediatorCore` verschieben.
+   Geschlossene `IRequestPreProcessor<>`/`IRequestPostProcessor<,>` werden ebenfalls gescannt, offene
+   generische nicht (wie MediatR; dafür `cfg.AddOpenRequestPre/PostProcessor` oder direkte Registrierung).
    **Behaviors werden bewusst nicht gescannt** — `IPipelineBehavior<,>` und `IStreamPipelineBehavior<,>`
    registriert der Aufrufer selbst; die Reihenfolge der Registrierung ist die Ausführungsreihenfolge.
 
@@ -80,7 +95,7 @@ object-typisierten Eintritt (`Send`/`CreateStream`/`Publish`) auf stark typisier
 
 7. **`Abstractions/`** — das öffentliche, MediatR-kompatible Vertrags-Surface (`IRequest`, `IRequest<T>`,
    `IStreamRequest<T>`, `INotification`, `IRequestHandler<,>`, `IStreamRequestHandler<,>`,
-   `INotificationHandler<>`, `IPipelineBehavior<,>`, `IStreamPipelineBehavior<,>`, `ISender`, `IPublisher`,
+   `INotificationHandler<>`, `IRequestPreProcessor<>`, `IRequestPostProcessor<,>`, `IPipelineBehavior<,>`, `IStreamPipelineBehavior<,>`, `ISender`, `IPublisher`,
    `IMediator`, `Unit`, `RequestHandlerDelegate<T>`, `StreamHandlerDelegate<T>`, `MessageHandlerDelegate<,>`,
    `IBaseRequest`). Diese Namen sind absichtlich identisch zu MediatR — nur Namespace (`Minicon.Mediator`)
    und `AddMediatR`→`AddMediator` unterscheiden sich. `MessageHandlerDelegate<,>` stammt zusätzlich aus

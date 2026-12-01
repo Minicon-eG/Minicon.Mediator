@@ -34,6 +34,9 @@ using Microsoft.Extensions.DependencyInjection;
 // 1) Register — scans the given assembly for handlers
 services.AddMediator(cfg => cfg.RegisterServicesFromAssemblyContaining<Ping>());
 
+// …or let it scan the calling assembly, when the handlers live next to the call site:
+services.AddMediator();
+
 // 2) Request / Response
 public record Ping(string Message) : IRequest<string>;
 
@@ -126,6 +129,28 @@ public sealed class CountingBehavior<TReq, TRes> : IStreamPipelineBehavior<TReq,
 Handlers are discovered by the same assembly scan as `IRequestHandler<,>`; stream
 behaviors are registered manually (`services.AddTransient<IStreamPipelineBehavior<…>, …>()`).
 
+## Pre- and post-processors
+
+`IRequestPreProcessor<TRequest>` and `IRequestPostProcessor<TRequest, TResponse>` work as in MediatR:
+pre-processors run before all behaviors, post-processors after all behaviors have returned — and only
+when the request succeeded. Order: pre-processors → behaviors → handler → behaviors → post-processors.
+
+```csharp
+public sealed class AuditPostProcessor<TRequest, TResponse> : IRequestPostProcessor<TRequest, TResponse>
+    where TRequest : IRequest<TResponse>
+{
+    public Task Process(TRequest request, TResponse response, CancellationToken ct) => /* ... */ Task.CompletedTask;
+}
+
+// open generic: register explicitly (not scanned) — via the configuration …
+services.AddMediator(cfg => cfg.AddOpenRequestPostProcessor(typeof(AuditPostProcessor<,>)));
+// … or directly on the service collection, also after AddMediator (e.g. in test setups)
+services.AddTransient(typeof(IRequestPostProcessor<,>), typeof(AuditPostProcessor<,>));
+```
+
+Closed processors (`: IRequestPreProcessor<CreateOrder>`) are picked up by the assembly scan. As long as
+no processor is registered at all, `Send` does not look for any.
+
 ### Two behavior shapes
 
 `IPipelineBehavior<TRequest, TResponse>` accepts either of two `Handle` overloads — implement
@@ -149,7 +174,10 @@ inner stages always run against the request the pipeline started with.
 ## Migrating from Mediator (martinothamar)
 
 - `using Mediator;` → `using Minicon.Mediator;`
-- `services.AddMediator()` (source-generated) → `services.AddMediator(cfg => cfg.RegisterServicesFromAssemblyContaining<T>())`
+- `services.AddMediator()` and `services.AddMediator(cfg => cfg.ServiceLifetime = …)` compile and work
+  unchanged: where `Mediator`'s source generator knows the handlers, this package scans the **calling
+  assembly** whenever no assembly was registered explicitly. Handlers in other assemblies still need
+  `cfg.RegisterServicesFromAssembly(ies)` / `RegisterServicesFromAssemblyContaining<T>()`.
 - `IRequest<T>`, `IPipelineBehavior<,>`, `MessageHandlerDelegate<,>` keep their names; behaviors in the
   `(request, cancellationToken, next)` / `ValueTask` shape compile unchanged (see above).
 - `cfg.ServiceLifetime` works as an alias of `cfg.Lifetime`. Note the default differs: `Transient` here
@@ -165,18 +193,22 @@ MediatR shapes (`Task` / `IAsyncEnumerable`).
 
 ## Migrating from MediatR
 
-Four replacements:
+Five replacements:
 
 - `using MediatR;` → `using Minicon.Mediator;`
 - `services.AddMediatR(...)` → `services.AddMediator(...)`
 - `MediatRServiceConfiguration` → `MediatorServiceConfiguration`
+- `using MediatR.Pipeline;` → drop it; `IRequestPreProcessor<>` / `IRequestPostProcessor<,>` live in
+  `Minicon.Mediator`. Explicit registrations of `RequestPreProcessorBehavior<,>` /
+  `RequestPostProcessorBehavior<,>` go away — processors are run by the mediator itself.
 - On request handlers: `IRequestHandler<,>` → `ITaskRequestHandler<,>`, keeping the
   `Task<TResponse> Handle(...)` body as is. (Or switch the return type to `ValueTask<TResponse>` and
   stay on `IRequestHandler<,>`.)
 
 All other type names (`IRequest`, `IRequest<T>`, `IStreamRequest<T>`, `INotification`,
 `IStreamRequestHandler<,>`, `INotificationHandler<>`, `IPipelineBehavior<,>`,
-`IStreamPipelineBehavior<,>`, `ISender`, `IPublisher`, `IMediator`, `Unit`) are unchanged —
+`IStreamPipelineBehavior<,>`, `IRequestPreProcessor<>`, `IRequestPostProcessor<,>`, `ISender`,
+`IPublisher`, `IMediator`, `Unit`) are unchanged —
 including notification handlers, which keep returning `Task`.
 
 ## License
