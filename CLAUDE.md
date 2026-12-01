@@ -27,7 +27,7 @@ dotnet test --filter "FullyQualifiedName~Publish_fans_out_to_all_handlers"
 ```
 
 Release/Publish nach NuGet.org läuft über GitHub Actions (`.github/workflows/publish.yml`):
-Push eines Tags `v*` auf `main` triggert `dotnet pack` + `dotnet nuget push` mit `secrets.NUGET_API_KEY`.
+Push eines Tags `v*` auf `main` triggert `dotnet pack` + `dotnet nuget push`. Authentifizierung per **NuGet Trusted Publishing** (OIDC, `NuGet/login@v1`, User `nitr0n`) — kein langlebiger API-Key; die Policy auf nuget.org ist an `Minicon-eG/Minicon.Mediator` + `publish.yml` gebunden.
 Die `Version` wird in `src/Minicon.Mediator/Minicon.Mediator.csproj` gepflegt (aktuell `3.0.0`) — vor einem
 neuen Release dort hochzählen und passend taggen. `artifacts/` ist gitignored und enthält lokal ggf. alte
 `.nupkg`-Stände; nicht als Versionsquelle verwenden.
